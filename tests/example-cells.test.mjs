@@ -29,6 +29,20 @@ test('the vault-secrets signing helper ships switched off', async () => {
   assert.equal(res.status, 404);
 });
 
+test('vault-secrets: the unset-vault placeholder is not a signing key', async () => {
+  const env = { WEBHOOK_SIGNING_SECRET: VAULT_UNSET };
+  assert.equal((await call(vault, env, '/health')).status, 503);
+  const index = await (await call(vault, env, '/')).json();
+  assert.equal(JSON.stringify(index.secrets.WEBHOOK_SIGNING_SECRET).includes('fingerprint'), false);
+
+  // A signature made with the placeholder, which anyone can read in the docs.
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(VAULT_UNSET),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = Buffer.from(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode('{}'))).toString('hex');
+  const res = await call(vault, env, '/webhook', { method: 'POST', headers: { 'x-signature': sig }, body: '{}' });
+  assert.equal(res.status, 503);
+});
+
 // ── SEC-070 ──────────────────────────────────────────────────────────────────
 test('url-shortener: writes and the link list need ADMIN_TOKEN; the redirect does not', async () => {
   const DB = fakeC3();
@@ -140,4 +154,52 @@ test('doc-markup: session codes are 8 random letters and short codes are refused
   assert.equal(seen.size, 20);
   assert.equal(markup.okCode('abc'), null);
   assert.equal(markup.okCode('ABCDEFGH'), 'abcdefgh');
+});
+
+// ── sense-coldchain ──────────────────────────────────────────────────────────
+import coldchain from '../sense-coldchain/cell.js';
+
+const mqtt = (device, metric, text) => ({
+  device,
+  topic: `tissue/acct/${device}/${metric}`,
+  text: () => text,
+  json: () => JSON.parse(text),
+  receivedTime: '2026-12-07T10:00:00.000Z',
+});
+
+test('sense-coldchain: a bare number is a reading, and a null value is not 0', async () => {
+  const env = { DB: fakeC3() };
+  await coldchain.sensor(mqtt('fridge-1', 'temperature', '4.2'), env);
+  await coldchain.sensor(mqtt('fridge-2', 'temperature', '{"value":"5.5","unit":"C"}'), env);
+  for (const bad of ['{"value":null}', '{"value":""}', '{"value":false}', '{"value":[]}', 'null', '"warm"', '']) {
+    await coldchain.sensor(mqtt('freezer-1', 'temperature', bad), env);
+  }
+  const rows = env.DB.raw.prepare('SELECT device, value FROM readings ORDER BY id').all().map((r) => ({ ...r }));
+  assert.deepEqual(rows, [{ device: 'fridge-1', value: 4.2 }, { device: 'fridge-2', value: 5.5 }]);
+});
+
+test('sense-coldchain: an MQTT device id is not a key for POST /readings', async () => {
+  const env = { DB: fakeC3() };
+  await coldchain.sensor(mqtt('fridge-1', 'temperature', '12'), env);
+  // A database written by a Cell that keyed MQTT devices "mqtt:" + id.
+  env.DB.raw.prepare("INSERT INTO devices (id, name, api_key, created_at) VALUES ('fridge-old', 'f', 'mqtt:fridge-old', 'x')").run();
+  for (const key of ['mqtt:fridge-1', 'mqtt:fridge-old']) {
+    const res = await call(coldchain, env, '/readings', {
+      method: 'POST',
+      headers: { 'x-device-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify({ metric: 'temperature', value: 4 }),
+    });
+    assert.equal(res.status, 403, key);
+  }
+  const stored = env.DB.raw.prepare("SELECT api_key FROM devices WHERE id = 'fridge-1'").get().api_key;
+  assert.match(stored, /^mqtt_[0-9a-f]{64}$/);
+
+  const reg = await (await call(coldchain, env, '/devices', json({ name: 'probe' }))).json();
+  const post = (value) => call(coldchain, env, '/readings', {
+    method: 'POST',
+    headers: { 'x-device-key': reg.api_key, 'content-type': 'application/json' },
+    body: JSON.stringify({ metric: 'temperature', value }),
+  });
+  assert.equal((await post(3)).status, 201);
+  assert.equal((await post(null)).status, 400);
 });

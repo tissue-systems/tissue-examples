@@ -105,27 +105,43 @@ async function ensureSchema(DB) {
 // ─── parseReading — SENSE.md canonical contract ──────────────────────────────
 
 /**
+ * toReading — a finite number from a number or a numeric string, else null.
+ * Number() alone reads null, "", false and [] as 0, which would store a sensor
+ * with a failed probe as a real 0 °C reading.
+ */
+function toReading(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/**
  * parseReading — extract { device, metric, value, unit, recorded_at } from a
  * synapse sensor event. Metric comes from the trailing topic segment(s).
- * Handles JSON payloads { value, unit, ts } and bare numeric strings.
+ * Handles JSON payloads { value, unit, ts } and bare numbers like `4.2`.
  */
 function parseReading(event) {
   // topic: tissue/<account>/<device>/<metric...>
   const metric = event.topic.split("/").slice(3).join("/") || "value";
   let value = null, unit = null, ts = null;
-  try {
-    const b = event.json(); // { value, unit, ts }
-    value = Number(b.value);
+  let b;
+  try { b = event.json(); } catch { b = undefined; }
+  if (b !== null && typeof b === "object" && !Array.isArray(b)) {
+    value = toReading(b.value);
     unit  = b.unit ?? null;
     ts    = b.ts   ?? null;
-  } catch {
-    const n = Number(event.text()); // bare numeric string
-    value = Number.isNaN(n) ? null : n;
+  } else {
+    // A bare number is valid JSON, so json() returns it rather than throwing.
+    // Anything else that isn't an object is tried as text.
+    value = typeof b === "number" ? toReading(b) : toReading(event.text());
   }
   return {
     device: event.device,
     metric,
-    value: Number.isNaN(value) ? null : value,
+    value,
     unit,
     recorded_at: ts || event.receivedTime || new Date().toISOString(),
   };
@@ -217,6 +233,12 @@ async function updateExcursion(DB, device, value, asset, now) {
 
 // ─── Shared ingest path ───────────────────────────────────────────────────────
 
+// Keys of auto-registered MQTT devices. POST /readings refuses both prefixes.
+// The "mqtt:" form is the device id with a prefix, so anyone could work it out,
+// and a database that already has rows keyed that way keeps them.
+const MQTT_KEY_PREFIX = "mqtt_";
+const isMqttKey = (k) => k.startsWith(MQTT_KEY_PREFIX) || k.startsWith("mqtt:");
+
 /**
  * recordReading — converges both sensor() and POST /readings onto one path.
  * Stores the reading and, for temperature metrics, drives excursion tracking.
@@ -226,9 +248,11 @@ async function recordReading(DB, { device, metric, value, unit, recorded_at }) {
 
   // Auto-register the device so /api/devices + dashboards discover MQTT-ingested
   // devices (the HTTP path registers via POST /devices; synapse ones do not).
+  // The key is random and never returned: an MQTT device has no use for one,
+  // and anything derived from its id would let anyone post readings as it.
   await DB.prepare(
     "INSERT OR IGNORE INTO devices (id, name, api_key, created_at) VALUES (?, ?, ?, ?)"
-  ).bind(device, device, "mqtt:" + device, recorded_at).run();
+  ).bind(device, device, MQTT_KEY_PREFIX + randomHex(32), recorded_at).run();
   await DB.prepare(
     "INSERT INTO readings (device, metric, value, unit, recorded_at) VALUES (?, ?, ?, ?, ?)"
   ).bind(device, metric, value ?? null, unit ?? null, now).run();
@@ -807,6 +831,7 @@ export default {
     if (method === "POST" && path === "/readings") {
       const apiKey = request.headers.get("x-device-key") ?? "";
       if (!apiKey) return jsonError("x-device-key header required", 401);
+      if (isMqttKey(apiKey)) return jsonError("invalid device key", 403);
 
       const dev = await env.DB.prepare(
         "SELECT id FROM devices WHERE api_key = ?"
@@ -817,11 +842,11 @@ export default {
       try {
         const body = await request.json();
         metric = (body.metric ?? "").toString().trim();
-        value  = Number(body.value);
+        value  = toReading(body.value);
         unit   = body.unit ? body.unit.toString().trim() : null;
       } catch { return jsonError("invalid JSON body", 400); }
       if (!metric)       return jsonError("metric is required", 400);
-      if (isNaN(value))  return jsonError("value must be a number", 400);
+      if (value == null) return jsonError("value must be a number", 400);
 
       const now = new Date().toISOString();
       await recordReading(env.DB, { device: dev.id, metric, value, unit, recorded_at: now });
