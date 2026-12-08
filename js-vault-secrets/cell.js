@@ -113,9 +113,13 @@ function helperEnabled(env) {
   return env.ENABLE_SIGNING_HELPER === "true";
 }
 
-/** A vault binding with no stored value is absent from env, not empty. */
+// A vault binding deployed before its value was set arrives as this literal
+// placeholder, not as undefined. It's printed in the docs, so treating it as a
+// secret would let anyone sign a webhook.
+const VAULT_UNSET = "***REMOVED***";
+
 function isConfigured(value) {
-  return typeof value === "string" && value.length > 0;
+  return typeof value === "string" && value.length > 0 && value !== VAULT_UNSET;
 }
 
 function hmacKey(secret, usages) {

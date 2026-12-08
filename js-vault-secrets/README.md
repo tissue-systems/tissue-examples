@@ -8,8 +8,9 @@ secret lives in the vault; `ribo.toml` carries only the key name.
 
 ## Setup
 
-The vault value must exist before the first deploy. A `vault` binding with nothing stored is
-absent at runtime (`env.WEBHOOK_SIGNING_SECRET === undefined`), not empty.
+The vault value must exist before the first deploy. A `vault` binding with nothing stored at
+deploy time arrives as the literal string `***REMOVED***`. The Cell treats that as unset:
+`/health` answers 503 and `/webhook` refuses every request until you set the value and redeploy.
 
 ```bash
 openssl rand -hex 32 | ribo vault set vault-secrets WEBHOOK_SIGNING_SECRET

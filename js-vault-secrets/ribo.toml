@@ -22,9 +22,9 @@ value   = "false"
 #   ribo vault set vault-secrets UPSTREAM_API_KEY
 #   ribo deploy
 #
-# A vault binding with no stored value is simply absent at runtime
-# (env.WEBHOOK_SIGNING_SECRET === undefined) — GET /health turns that into a
-# 503 instead of letting it fail silently.
+# Deploy before the value is set and the binding arrives as the literal string
+# "***REMOVED***". The Cell treats that the same as a missing secret: GET /health
+# answers 503 and /webhook refuses everything until you set it and redeploy.
 [[bindings]]
 type    = "vault"
 binding = "WEBHOOK_SIGNING_SECRET"
